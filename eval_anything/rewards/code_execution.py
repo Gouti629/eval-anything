@@ -20,6 +20,36 @@ _BWRAP_ARGS = [
     "--die-with-parent",
 ]
 
+def _set_child_limits():
+    """POSIX rlimits for executed code (runs in the child before exec).
+
+    Applied to both the plain subprocess and bwrap, whose sandbox inherits
+    them: memory, process count (contains fork bombs) and output file size.
+    """
+    import resource
+
+    resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
+    resource.setrlimit(resource.RLIMIT_NPROC, (32, 32))
+    try:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (10 * 1024 * 1024, 10 * 1024 * 1024))
+    except (ValueError, OSError):
+        pass
+
+
+def _bwrap_command(script_path: str) -> list:
+    """bwrap invocation for one script.
+
+    The script lives in the host temp dir, which ``--tmpfs /tmp`` (or
+    ``/home``) hides inside the sandbox, so it is bind-mounted read-only at its
+    own path after the tmpfs mounts.
+    """
+    return [
+        "bwrap", *_BWRAP_ARGS,
+        "--ro-bind", script_path, script_path,
+        sys.executable, "-I", "-u", script_path,
+    ]
+
+
 _USERNS_HINT = (
     "On Ubuntu 24.04+ this is usually the AppArmor restriction on unprivileged user "
     "namespaces (sysctl kernel.apparmor_restrict_unprivileged_userns)."
@@ -37,25 +67,37 @@ def set_sandbox_mode(mode: str):
 
 
 def _probe_bwrap() -> "tuple[bool, str]":
-    """Check once whether bwrap can actually start a sandbox with our flags.
+    """Check once that bwrap can run a script file exactly as real runs do.
 
-    An installed bwrap can still fail at startup (e.g. user namespaces blocked
-    by AppArmor). Every run would then exit non-zero, which reads as "the
-    tests failed", so all code would silently score 0.
+    Any setup failure (user namespaces blocked by AppArmor, the script not
+    visible inside the sandbox, ...) makes every run exit non-zero, which reads
+    as "the tests failed", so all code would silently score 0. The probe goes
+    through ``_bwrap_command`` with a real temp file to catch all of these.
     """
     global _bwrap_probe
     if _bwrap_probe is None:
+        temp_path = None
         try:
+            fd, temp_path = tempfile.mkstemp(suffix=".py", prefix="eval_probe_")
+            with os.fdopen(fd, "w") as f:
+                f.write("pass\n")
             result = subprocess.run(
-                ["bwrap", *_BWRAP_ARGS, sys.executable, "-I", "-c", "pass"],
+                _bwrap_command(temp_path),
                 capture_output=True,
                 timeout=30,
                 cwd="/tmp",
+                preexec_fn=_set_child_limits,
             )
             detail = result.stderr.decode(errors="replace").strip()[:500]
             _bwrap_probe = (result.returncode == 0, detail or f"exit code {result.returncode}")
         except (OSError, subprocess.SubprocessError) as e:
             _bwrap_probe = (False, str(e))
+        finally:
+            if temp_path is not None:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
     return _bwrap_probe
 
 
@@ -69,7 +111,7 @@ def _detect_sandbox() -> str:
             return "bwrap"
         if not _sandbox_warned:
             print(
-                f"\n  WARNING: bwrap is installed but cannot create a sandbox ({detail}).\n"
+                f"\n  WARNING: bwrap is installed but cannot run code in a sandbox ({detail}).\n"
                 f"  {_USERNS_HINT}\n"
                 "  Falling back to UNSANDBOXED execution. Use --sandbox docker for isolation.\n",
                 flush=True,
@@ -92,7 +134,7 @@ def execute_code_detailed(code: str, test_code: str, timeout: int = 10) -> tuple
         ok, detail = _probe_bwrap()
         if not ok:
             raise RuntimeError(
-                f"sandbox 'bwrap' was requested but bubblewrap cannot start a sandbox here: {detail}. "
+                f"sandbox 'bwrap' was requested but bubblewrap cannot run code in a sandbox here: {detail}. "
                 f"{_USERNS_HINT}"
             )
         return _execute_bwrap(full_code, timeout)
@@ -128,17 +170,7 @@ def _execute_subprocess(full_code: str, timeout: int) -> float:
 
         kwargs = {}
         if platform.system() != "Windows":
-            import resource
-
-            def _set_limits():
-                resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
-                resource.setrlimit(resource.RLIMIT_NPROC, (32, 32))
-                try:
-                    resource.setrlimit(resource.RLIMIT_FSIZE, (10 * 1024 * 1024, 10 * 1024 * 1024))
-                except (ValueError, OSError):
-                    pass
-
-            kwargs["preexec_fn"] = _set_limits
+            kwargs["preexec_fn"] = _set_child_limits
 
         result = subprocess.run(
             [sys.executable, "-u", temp_path],
@@ -167,10 +199,11 @@ def _execute_bwrap(full_code: str, timeout: int) -> float:
             f.write(full_code)
 
         result = subprocess.run(
-            ["bwrap", *_BWRAP_ARGS, sys.executable, "-I", "-u", temp_path],
+            _bwrap_command(temp_path),
             capture_output=True,
             timeout=timeout,
             cwd="/tmp",
+            preexec_fn=_set_child_limits,
         )
         return (1.0, "pass") if result.returncode == 0 else (0.0, "fail")
     except subprocess.TimeoutExpired:

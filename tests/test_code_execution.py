@@ -138,13 +138,37 @@ class TestBwrapProbe:
         install(1, b"bwrap: setting up uid map: Permission denied")
         assert ce._detect_sandbox() == "none"
         out = capsys.readouterr().out
-        assert "cannot create a sandbox" in out and "uid map" in out
+        assert "cannot run code in a sandbox" in out and "uid map" in out
 
     def test_working_bwrap_is_used(self, linux_with_bwrap):
         ce, install = linux_with_bwrap
         calls = install(0)
         assert ce._detect_sandbox() == "bwrap"
         assert calls[0][0] == "bwrap" and "--unshare-all" in calls[0]
+
+    def test_probe_runs_a_script_file_like_real_runs(self, linux_with_bwrap):
+        """A `-c pass` probe passed on CI while every real script was invisible
+        inside the sandbox; the probe must use the same command as real runs."""
+        ce, install = linux_with_bwrap
+        calls = install(0)
+        ce._probe_bwrap()
+        cmd = calls[0]
+        assert "-c" not in cmd
+        script = cmd[-1]
+        assert script.endswith(".py")
+        assert cmd == ce._bwrap_command(script)
+
+    def test_script_bind_mounted_after_tmpfs(self):
+        """The script sits in the host temp dir, which --tmpfs /tmp hides; it must be
+        bind-mounted at its own path *after* the tmpfs mounts to be visible."""
+        from eval_anything.rewards.code_execution import _bwrap_command
+
+        cmd = _bwrap_command("/tmp/eval_exec_abc.py")
+        bind = cmd.index("--ro-bind", cmd.index("--tmpfs"))
+        assert cmd[bind:bind + 3] == ["--ro-bind", "/tmp/eval_exec_abc.py", "/tmp/eval_exec_abc.py"]
+        last_tmpfs = max(i for i, a in enumerate(cmd) if a == "--tmpfs")
+        assert bind > last_tmpfs
+        assert cmd[-1] == "/tmp/eval_exec_abc.py"
 
     def test_probe_runs_once(self, linux_with_bwrap):
         ce, install = linux_with_bwrap
@@ -158,7 +182,7 @@ class TestBwrapProbe:
         install(1, b"bwrap: No permissions to create new namespace")
         ce.set_sandbox_mode("bwrap")
         try:
-            with pytest.raises(RuntimeError, match="cannot start a sandbox"):
+            with pytest.raises(RuntimeError, match="cannot run code in a sandbox"):
                 ce.execute_code_detailed("x = 1", "assert x == 1")
         finally:
             ce.set_sandbox_mode("auto")
