@@ -10,6 +10,8 @@ def batched_generate_hf(
     max_new_tokens: int = 512,
     temperature: float = 0.0,
     num_return_sequences: int = 1,
+    top_p: float = 1.0,
+    seed: int | None = None,
 ) -> list[GenerationResult]:
     import torch
 
@@ -36,6 +38,10 @@ def batched_generate_hf(
     }
     if temperature > 0:
         gen_kwargs["temperature"] = temperature
+        gen_kwargs["top_p"] = top_p
+
+    if seed is not None:
+        torch.manual_seed(seed)
 
     with torch.no_grad():
         output_ids = model.generate(**inputs, **gen_kwargs)
@@ -49,16 +55,14 @@ def batched_generate_hf(
         batch_texts = texts[i:i + num_return_sequences]
         batch_ids = new_ids[i:i + num_return_sequences]
         if pad_id is not None:
-            token_count = sum(int((ids != pad_id).sum()) for ids in batch_ids)
-            truncated = any(
-                int((ids != pad_id).sum()) >= max_new_tokens for ids in batch_ids
-            )
+            lengths = [int((ids != pad_id).sum()) for ids in batch_ids]
         else:
-            token_count = sum(len(ids) for ids in batch_ids)
-            truncated = any(len(ids) >= max_new_tokens for ids in batch_ids)
+            lengths = [len(ids) for ids in batch_ids]
+        per_sample = [n >= max_new_tokens for n in lengths]
         results.append(GenerationResult(
             text=batch_texts,
-            token_count=token_count,
-            truncated=truncated,
+            token_count=sum(lengths),
+            truncated=any(per_sample),
+            sample_truncated=per_sample,
         ))
     return results

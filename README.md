@@ -7,6 +7,8 @@ Lightweight LLM evaluation harness with vLLM-accelerated inference, resumable ru
 ```bash
 pip install -e .              # HuggingFace backend (CPU/Mac/CUDA)
 pip install -e ".[vllm]"      # + vLLM backend (CUDA required)
+pip install -e ".[math]"      # + math-verify for the math_verify scorer (Python >= 3.10)
+pip install -e ".[lora]"      # + peft, for LoRA adapters on the HF backend
 pip install -e ".[test]"      # + test dependencies
 ```
 
@@ -37,6 +39,11 @@ eval-anything --model meta-llama/Llama-3-70B --eval_config default --tensor_para
 # 5-shot prompting
 eval-anything --model Qwen/Qwen2.5-0.5B --eval_config default --few_shot 5
 
+# LoRA checkpoint on MATH-500 + GSM8K, mean@4 sampling, thinking off (the default)
+eval-anything --model Qwen/Qwen3-1.7B --lora ./checkpoints/checkpoint-500 \
+  --eval_config examples/math_boxed.yaml \
+  --samples_per_prompt 4 --temperature 1.0 --seed 0
+
 # Compare two result files
 eval-anything --compare results/run1.json results/run2.json
 ```
@@ -54,8 +61,14 @@ results = quick_eval(model=llm, eval_configs="default", limit=50)
 # HuggingFace
 results = quick_eval(model=hf_model, tokenizer=tokenizer, eval_configs="default", limit=50)
 
+# vLLM + LoRA adapter (create the LLM with enable_lora=True, max_lora_rank=...), mean@4
+results = quick_eval(model=llm, eval_configs="examples/math_boxed.yaml", lora_path="ckpt/step-500",
+                     samples_per_prompt=4, temperature=1.0, seed=0)
+
 # Returns: {"gsm8k": {"score": 0.42, "n": 50, "correct": 21, "timing": {...}}, ...}
 ```
+
+For HuggingFace models with an adapter, pass the `peft.PeftModel` itself as `model`.
 
 ### WandB integration
 
@@ -95,11 +108,16 @@ for name, r in results.items():
 | `--model` | (required) | Model name or path. Repeat for multiple. |
 | `--backend` | `vllm` | `vllm` (GPU) or `hf` (CPU/Mac/CUDA). |
 | `--device` | `cuda` | Inference device. |
-| `--batch_size` | `8` | Batch size, or `auto` to maximize from GPU memory. |
+| `--batch_size` | `default` | Prompts per generate call: an int, `all` (one call), `auto` (fit GPU memory), or `default` (1024 for vLLM, 8 for HF). |
 | `--max_new_tokens` | `512` | Token limit, or `auto` to maximize from GPU memory. |
 | `--temperature` | `0.0` | Sampling temperature. 0 = greedy. |
+| `--top_p` | `1.0` | Nucleus sampling `top_p`. |
+| `--seed` | — | Sampling seed (vLLM `SamplingParams.seed`; `torch.manual_seed` for HF). |
+| `--samples_per_prompt` | `1` | Samples per prompt for non-code evals; reports mean@n. Needs `--temperature > 0`. |
+| `--lora` | — | Local PEFT LoRA adapter directory applied on top of `--model`. |
+| `--max_lora_rank` | `64` | Largest LoRA rank vLLM allocates for; must be ≥ the adapter's `r`. |
 | `--tensor_parallel` | `1` | Number of GPUs for tensor parallelism (vLLM only). |
-| `--think` | off | Keep `<think>` token for reasoning models. |
+| `--think` | off | Enable thinking mode for reasoning models (see below). |
 
 **Eval specification**
 
@@ -111,7 +129,8 @@ for name, r in results.items():
 | `--split` | `test` | Dataset split. |
 | `--question_field` | — | Prompt field. |
 | `--answer_field` | — | Ground truth field. |
-| `--scorer` | `exact_match` | `exact_match`, `number_extract`, `boxed_latex`, `letter_match`, `code_exec`. |
+| `--scorer` | `exact_match` | `exact_match`, `number_extract`, `boxed_latex`, `math_verify`, `letter_match`, `code_exec`. |
+| `--delimiter` | — | Ground-truth delimiter for `number_extract` / `math_verify` (e.g. `####`). |
 | `--formatter` | `plain` | `plain`, `multiple_choice`, `code_completion`. |
 | `--few_shot` | — | Number of few-shot examples from train split. |
 | `--few_shot_split` | `train` | Split to sample few-shot examples from. |
@@ -144,7 +163,44 @@ for name, r in results.items():
   few_shot: 5                # optional
   few_shot_split: train      # optional
   max_new_tokens: 1024       # optional per-eval override
+  samples_per_prompt: 4      # optional per-eval override (non-code evals)
 ```
+
+`examples/math_boxed.yaml` holds MATH-500 and GSM8K test configs that ask for a `\boxed{}` answer and score it with `math_verify`.
+
+## Scorers
+
+| Scorer | What it does |
+|---|---|
+| `exact_match` | Whitespace/case-normalized string equality. |
+| `number_extract` | Number after `delimiter`, else the last number in the output. |
+| `boxed_latex` | Last `\boxed{}` (falls back to the last number), light LaTeX normalization. |
+| `math_verify` | Last `\boxed{}` checked for mathematical equivalence with [math-verify](https://github.com/huggingface/Math-Verify) (`\dfrac{1}{2}` = `0.5`, `72.0` = `72`, sets, intervals, `\text{}` answers). **No box scores 0**, with no number fallback. With `delimiter`, the ground truth is the text after it with commas removed (GSM8K `#### 1,000` → `1000`). Needs `.[math]`. |
+| `letter_match` | Multiple-choice letter A–D. |
+| `code_exec` | Runs the extracted code against the test asserts in a sandbox. |
+
+math-verify's built-in timeouts are disabled: they rely on `signal.alarm`, which fails outside the main thread (the runner scores in a worker thread), and on Windows they start a process per call. So scores don't depend on thread or platform, but a pathological expression can't be interrupted. math-verify logs a one-time warning about this.
+
+## Thinking mode
+
+By default prompts are built with thinking **off**. `enable_thinking=<--think>` is passed to `tokenizer.apply_chat_template`. Qwen3's template then appends an empty `<think>\n\n</think>\n\n` block, which is how Qwen3 turns thinking off. Templates that don't use the kwarg ignore it. For templates that always open a `<think>` block in the generation prompt, a dangling `<think>` opener is still stripped, as before.
+
+## LoRA adapters
+
+`--lora PATH` evaluates a local PEFT adapter directory (`adapter_config.json` + `adapter_model.safetensors`) on top of `--model`:
+
+- **vLLM**: the engine is started with `enable_lora=True, max_lora_rank=--max_lora_rank`, and every generate call carries a `LoRARequest`. Its int id comes from the adapter's absolute path and weights hash, so an adapter overwritten in place is never served from vLLM's cache. An adapter whose `r` is above `--max_lora_rank` is rejected before the model loads.
+- **HF**: the adapter is attached with `peft.PeftModel.from_pretrained` (needs `.[lora]`).
+
+Results are keyed as `<model>::lora=<abs adapter path>`, so summaries and `--compare` show the checkpoint name. One adapter per run.
+
+## Sampling: mean@k
+
+`--samples_per_prompt N` (or `samples_per_prompt:` per eval in YAML) samples N completions per prompt for non-code evals. Each sample is scored, an example's score is the mean over its samples, and the eval score is the mean over examples (metric `mean@N`). Each example record stores `sample_scores` and `samples`, which hold the full text, parsed answer, failure type and truncation flag per sample. `correct` counts examples with at least one correct sample. Use `--seed` for reproducible sampling and `--top_p` for nucleus sampling. Code evals keep using `--pass_k`.
+
+## Throughput with vLLM
+
+vLLM batches and schedules requests itself, so it is fastest when given many prompts at once. Small chunks (the old default of 8) leave the GPU idle between calls. The vLLM backend now sends 1024 prompts per call by default; `--batch_size all` sends a whole eval in one call. Partial results are saved between calls, so larger batches mean less progress is saved if a run is interrupted mid-call. The HF backend keeps its default of 8, since it pads every chunk to one tensor. With `--max_new_tokens auto`, the default batch size stays 8 because the token budget is sized for one chunk; `--batch_size all` can't be combined with it.
 
 ## Sandboxed code execution
 
@@ -160,7 +216,7 @@ Code evals (`code_exec` scorer) run model-generated code. Sandbox options:
 
 ## Resume and fingerprinting
 
-Runs are fingerprinted (model, eval config, generation params, backend, think mode). Partial results are saved after each batch. On restart, matching partial files resume from where they left off. Examples are matched by content hash, not row index.
+Runs are fingerprinted (model, eval config, generation params including `samples_per_prompt`/`seed`/`top_p`, backend, think mode, and the LoRA adapter's absolute path plus SHA-256 of its weights and config). Partial results are saved after each batch. On restart, matching partial files resume from where they left off, so results from different checkpoints or sampling settings are never mixed. Examples are matched by content hash, not row index. The adapter identity, sampling settings and package version are also recorded in the result file's `manifest`.
 
 ## Running tests
 
@@ -169,4 +225,4 @@ pip install -e ".[test]"
 pytest
 ```
 
-Tests run on Python 3.10+ without GPU, vLLM, or network access.
+Tests run on Python 3.10+ without GPU, vLLM, or network access. The `math_verify` equivalence tests are skipped unless `math-verify` is installed (`pip install -e ".[test,math]"`).

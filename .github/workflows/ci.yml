@@ -37,7 +37,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: pip install -e ".[test]"
+        run: pip install -e ".[test,math]"
 
       - name: Run tests
         run: pytest -v

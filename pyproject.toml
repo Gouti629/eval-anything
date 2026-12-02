@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eval-anything"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lightweight LLM evaluation harness with vLLM-accelerated inference"
 requires-python = ">=3.9"
 readme = "README.md"
@@ -32,6 +32,8 @@ Repository = "https://github.com/Gouti629/eval-anything"
 
 [project.optional-dependencies]
 vllm = ["vllm>=0.6.0"]
+math = ["math-verify>=0.8.0; python_version >= '3.10'"]
+lora = ["peft>=0.10"]
 test = ["pytest>=7.0"]
 lint = ["ruff>=0.4"]
 

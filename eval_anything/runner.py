@@ -15,6 +15,7 @@ from datetime import datetime
 import torch
 from tqdm import tqdm
 
+from eval_anything import __version__
 from eval_anything.evals.generic import GenericEval, config_fingerprint, validate_config
 from eval_anything.models import load_model
 from eval_anything.plotting.compare import plot_comparison, sanitize_model_name
@@ -34,23 +35,166 @@ _find_matching_partial = find_matching_partial
 _is_example_done = is_example_done
 
 
+_DEFAULT_BATCH_SIZES = {"vllm": 1024, "hf": 8}
+_ADAPTER_WEIGHT_FILES = ("adapter_model.safetensors", "adapter_model.bin")
+
+
 def pass_at_k(n: int, c: int, k: int) -> float:
     if n - c < k:
         return 1.0
     return 1.0 - math.comb(n - c, k) / math.comb(n, k)
 
 
-def _run_fingerprint(models: list[str], eval_configs: list[dict], gen_params: dict, think: bool = False) -> str:
+def _resolve_batch_size(batch_size, backend: str, auto_tokens: bool = False):
+    """Map the public batch_size value to int | "all" | None (None = auto-tune).
+
+    ``"default"`` resolves per backend: vLLM schedules requests itself and is
+    starved by small chunks, so it gets a large default; HF keeps 8. With
+    max_new_tokens auto-tuning, the token budget is sized for one chunk, so
+    ``"default"`` keeps the pre-0.2 value of 8 and ``"all"`` is rejected.
+    """
+    if batch_size == "default":
+        return 8 if auto_tokens else _DEFAULT_BATCH_SIZES.get(backend, 8)
+    if batch_size == "all" and auto_tokens:
+        raise ValueError("batch_size='all' cannot be combined with max_new_tokens auto-tuning; "
+                         "pass a numeric batch_size or a fixed max_new_tokens")
+    if batch_size is None or batch_size == "all":
+        return batch_size
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int):
+        raise ValueError(f"batch_size must be an int >= 1, 'all', 'default' or None (auto), got {batch_size!r}")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    return batch_size
+
+
+def _chunk_size(batch_size, n_items: int) -> int:
+    if batch_size == "all":
+        return max(n_items, 1)
+    return batch_size
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _adapter_identity(lora_path: str) -> dict:
+    """Identify a LoRA adapter by absolute path and content hashes.
+
+    Goes into the run fingerprint and manifest, so a resumed run can never mix
+    results from two different checkpoints, even ones saved to the same path.
+    """
+    abs_path = os.path.abspath(lora_path)
+    if not os.path.isdir(abs_path):
+        raise FileNotFoundError(f"LoRA adapter directory not found: {abs_path}")
+    config_file = os.path.join(abs_path, "adapter_config.json")
+    if not os.path.isfile(config_file):
+        raise FileNotFoundError(f"LoRA adapter at {abs_path} has no adapter_config.json")
+    weights = next(
+        (os.path.join(abs_path, f) for f in _ADAPTER_WEIGHT_FILES if os.path.isfile(os.path.join(abs_path, f))),
+        None,
+    )
+    if weights is None:
+        raise FileNotFoundError(f"LoRA adapter at {abs_path} has none of {list(_ADAPTER_WEIGHT_FILES)}")
+
+    rank = None
+    try:
+        with open(config_file) as f:
+            rank = json.load(f).get("r")
+    except (OSError, ValueError):
+        pass
+
+    return {
+        "path": abs_path,
+        "weights_file": os.path.basename(weights),
+        "weights_sha256": _sha256_file(weights),
+        "config_sha256": _sha256_file(config_file),
+        "rank": rank,
+    }
+
+
+def _lora_int_id(identity: dict) -> int:
+    """Stable positive int id for vLLM, derived from path and weights hash.
+
+    Including the weights hash means overwriting an adapter in place yields a
+    new id, so vLLM's adapter cache cannot serve the stale weights.
+    """
+    key = f"{identity['path']}|{identity['weights_sha256']}"
+    return int(hashlib.sha256(key.encode()).hexdigest()[:8], 16) % (2**31 - 1) + 1
+
+
+def _build_lora_request(identity: dict):
+    from vllm.lora.request import LoRARequest
+
+    name = f"{os.path.basename(identity['path']) or 'adapter'}-{identity['weights_sha256'][:8]}"
+    return LoRARequest(name, _lora_int_id(identity), identity["path"])
+
+
+def _check_lora_rank(identity: dict, max_lora_rank: int):
+    rank = identity.get("rank")
+    if isinstance(rank, int) and rank > max_lora_rank:
+        raise ValueError(
+            f"LoRA adapter rank r={rank} exceeds max_lora_rank={max_lora_rank}; "
+            f"pass --max_lora_rank {rank} (or larger)"
+        )
+
+
+def _check_scorer_dependencies(eval_configs: list[dict]):
+    """Fail before model loading if a scorer's optional dependency is missing.
+
+    Scoring errors are recorded per example (status "error", score 0), so a
+    missing package would otherwise surface as a silent 0% after generation.
+    """
+    if any(cfg.get("scorer") == "math_verify" for cfg in eval_configs):
+        from eval_anything.rewards.scorers import _load_math_verify
+        _load_math_verify()
+
+
+def _effective_samples_per_prompt(eval_obj: GenericEval, samples_per_prompt: int) -> int:
+    if eval_obj.is_code_eval:
+        return 1
+    return eval_obj.samples_per_prompt or samples_per_prompt
+
+
+def _validate_sampling(eval_configs: list[dict], samples_per_prompt: int, temperature: float, top_p: float):
+    if isinstance(samples_per_prompt, bool) or not isinstance(samples_per_prompt, int) or samples_per_prompt < 1:
+        raise ValueError(f"samples_per_prompt must be an integer >= 1, got {samples_per_prompt!r}")
+    if not 0.0 < top_p <= 1.0:
+        raise ValueError(f"top_p must be in (0, 1], got {top_p}")
+    if temperature > 0:
+        return
+    for cfg in eval_configs:
+        if cfg.get("scorer") == "code_exec":
+            continue
+        k = cfg.get("samples_per_prompt") or samples_per_prompt
+        if k > 1:
+            raise ValueError(
+                f"Eval {cfg.get('name', '?')!r} uses samples_per_prompt={k} with temperature={temperature}; "
+                f"greedy decoding would make every sample identical. Set temperature > 0."
+            )
+
+
+def _run_fingerprint(
+    models: list[str],
+    eval_configs: list[dict],
+    gen_params: dict,
+    think: bool = False,
+    adapter: dict | None = None,
+) -> str:
     parts = {
         "models": sorted(models),
         "evals": [config_fingerprint(c, gen_params) for c in eval_configs],
         "gen": gen_params,
         "think": think,
+        "adapter": adapter,
     }
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:16]
 
 
-def _build_manifest(models, eval_configs, gen_params, device, think, backend="vllm"):
+def _build_manifest(models, eval_configs, gen_params, device, think, backend="vllm", lora=None):
     gpu_name = None
     if device.startswith("cuda") and torch.cuda.is_available():
         idx = 0
@@ -69,6 +213,8 @@ def _build_manifest(models, eval_configs, gen_params, device, think, backend="vl
         "gpu": gpu_name,
         "think": think,
         "backend": backend,
+        "lora": lora,
+        "eval_anything_version": __version__,
         "python_version": sys.version,
         "torch_version": torch.__version__,
         "platform": platform.platform(),
@@ -130,8 +276,12 @@ def _detect_backend(model) -> str:
     return "hf"
 
 
-def _make_generate_fn(backend: str, model, tokenizer):
-    """Return a unified generate(prompts, **kwargs) callable."""
+def _make_generate_fn(backend: str, model, tokenizer, lora_request=None):
+    """Return a unified generate(prompts, **kwargs) callable.
+
+    ``lora_request`` applies to the vLLM backend only; HF adapters are attached
+    to the model at load time.
+    """
     if backend == "hf":
         from eval_anything.utils.generation_hf import batched_generate_hf
 
@@ -141,6 +291,8 @@ def _make_generate_fn(backend: str, model, tokenizer):
         return _gen
 
     def _gen(prompts, **kw):
+        if lora_request is not None:
+            kw["lora_request"] = lora_request
         return batched_generate(model, prompts, **kw)
 
     return _gen
@@ -151,7 +303,7 @@ def evaluate(
     eval_configs: list[dict],
     comment: str | None = None,
     output_dir: str = "./results",
-    batch_size: int | None = 8,
+    batch_size: int | str | None = "default",
     max_new_tokens: int | None = 512,
     temperature: float = 0.0,
     pass_k: int | None = None,
@@ -160,20 +312,43 @@ def evaluate(
     limit: int | None = None,
     backend: str = "vllm",
     tensor_parallel_size: int = 1,
+    samples_per_prompt: int = 1,
+    seed: int | None = None,
+    top_p: float = 1.0,
+    lora_path: str | None = None,
+    max_lora_rank: int = 64,
 ) -> str:
+    """Evaluate one or more models on a list of eval configs; return the results path.
+
+    batch_size: prompts per generate call. ``"default"`` = 1024 for vLLM, 8 for
+    HF; ``"all"`` = a single call with every prompt; ``None`` = auto-tune.
+    samples_per_prompt: for non-code evals, sample n completions per prompt and
+    report mean@n (example score = mean over samples). Code evals use pass_k.
+    lora_path: local PEFT adapter directory applied on top of the base model.
+    """
     for cfg in eval_configs:
         errors = validate_config(cfg)
         if errors:
             raise ValueError(f"Invalid eval config {cfg.get('name', '?')}: {'; '.join(errors)}")
 
-    if batch_size is not None and batch_size < 1:
-        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    batch_size = _resolve_batch_size(batch_size, backend, auto_tokens=max_new_tokens is None)
     if max_new_tokens is not None and max_new_tokens < 1:
         raise ValueError(f"max_new_tokens must be >= 1, got {max_new_tokens}")
     if pass_k is not None and pass_k < 1:
         raise ValueError(f"pass_k must be >= 1, got {pass_k}")
     if limit is not None and limit < 1:
         raise ValueError(f"limit must be >= 1, got {limit}")
+    _validate_sampling(eval_configs, samples_per_prompt, temperature, top_p)
+
+    adapter = None
+    if lora_path is not None:
+        if len(models) > 1:
+            raise ValueError("lora_path applies to a single base model; pass exactly one model")
+        adapter = _adapter_identity(lora_path)
+        if backend == "vllm":
+            _check_lora_rank(adapter, max_lora_rank)
+
+    _check_scorer_dependencies(eval_configs)
 
     os.makedirs(output_dir, exist_ok=True)
 
@@ -193,9 +368,16 @@ def evaluate(
         "backend": backend,
         "auto_batch": auto_batch,
         "auto_tokens": auto_tokens,
+        "samples_per_prompt": samples_per_prompt,
+        "seed": seed,
+        "top_p": top_p,
     }
 
-    fingerprint = _run_fingerprint(models, eval_configs, gen_params, think=think)
+    lora_manifest = None
+    if adapter is not None:
+        lora_manifest = {**adapter, "max_lora_rank": max_lora_rank if backend == "vllm" else None}
+
+    fingerprint = _run_fingerprint(models, eval_configs, gen_params, think=think, adapter=adapter)
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
 
     existing = _find_matching_partial(output_dir, fingerprint)
@@ -208,7 +390,8 @@ def evaluate(
             "timestamp": timestamp,
             "fingerprint": fingerprint,
             "comment": comment,
-            "manifest": _build_manifest(models, eval_configs, gen_params, device, think, backend),
+            "manifest": _build_manifest(models, eval_configs, gen_params, device, think, backend,
+                                        lora=lora_manifest),
             "results": {},
             "config": gen_params,
             "examples": {},
@@ -225,13 +408,23 @@ def evaluate(
     try:
         for model_path in models:
             model_key = model_path
+            lora_request = None
             print(f"\nLoading model: {model_path} (backend={backend})")
+            if adapter is not None:
+                # Key results by base+adapter so summaries and --compare show the checkpoint.
+                model_key = f"{model_path}::lora={adapter['path']}"
+                print(f"  LoRA adapter: {adapter['path']} (sha256 {adapter['weights_sha256'][:12]})")
             if backend == "hf":
                 from eval_anything.models.loader_hf import load_model_hf
-                llm, tokenizer = load_model_hf(model_path, device=device)
+                hf_kwargs = {"lora_path": adapter["path"]} if adapter is not None else {}
+                llm, tokenizer = load_model_hf(model_path, device=device, **hf_kwargs)
             else:
+                lora_kwargs = {}
+                if adapter is not None:
+                    lora_kwargs = {"enable_lora": True, "max_lora_rank": max_lora_rank}
+                    lora_request = _build_lora_request(adapter)
                 llm, tokenizer = load_model(model_path, device=device,
-                                            tensor_parallel_size=tensor_parallel_size)
+                                            tensor_parallel_size=tensor_parallel_size, **lora_kwargs)
 
             if auto_batch or auto_tokens:
                 from eval_anything.utils.auto_tune import auto_tune_params
@@ -241,7 +434,7 @@ def evaluate(
                     max_new_tokens=None if auto_tokens else max_new_tokens,
                 )
 
-            generate_fn = _make_generate_fn(backend, llm, tokenizer)
+            generate_fn = _make_generate_fn(backend, llm, tokenizer, lora_request=lora_request)
 
             model_info = state["manifest"].setdefault("model_info", {})
             try:
@@ -279,7 +472,10 @@ def evaluate(
 
                 eval_max_tokens = eval_obj.max_new_tokens or max_new_tokens
                 use_pass_k = pass_k is not None and eval_obj.is_code_eval
-                num_samples = pass_k if use_pass_k else 1
+                mean_k = _effective_samples_per_prompt(eval_obj, samples_per_prompt)
+                if eval_obj.is_code_eval and samples_per_prompt > 1:
+                    print(f"    note: samples_per_prompt ignored for code eval {eval_name} (use --pass_k)")
+                num_samples = pass_k if use_pass_k else mean_k
                 sample_temp = temperature if temperature > 0 else (0.8 if use_pass_k else 0.0)
 
                 ctr = {"total_score": 0.0, "correct": 0, "incorrect": 0,
@@ -330,6 +526,7 @@ def evaluate(
                 pending_future = None
                 pending_gen_tokens = 0
 
+                step = _chunk_size(batch_size, len(remaining_with_prompts))
                 chunk_idx = 0
                 _last_save = time.time()
                 while chunk_idx < len(remaining_with_prompts):
@@ -344,7 +541,7 @@ def evaluate(
                             _last_save = time.time()
                         pending_future = None
 
-                    chunk = remaining_with_prompts[chunk_idx : chunk_idx + batch_size]
+                    chunk = remaining_with_prompts[chunk_idx : chunk_idx + step]
                     batch_indices = [item[0] for item in chunk]
                     batch_examples = [item[1] for item in chunk]
                     prompts = [item[2] for item in chunk]
@@ -356,6 +553,8 @@ def evaluate(
                             max_new_tokens=eval_max_tokens,
                             temperature=sample_temp,
                             num_return_sequences=num_samples,
+                            top_p=top_p,
+                            seed=seed,
                         )
                         total_gen_time += time.time() - gen_start
                     except Exception as e:
@@ -376,15 +575,15 @@ def evaluate(
                             ctr["errored"] += 1
                             pbar.update(1)
                         _save_state_atomic(partial_file, state)
-                        chunk_idx += batch_size
+                        chunk_idx += step
                         continue
 
                     pending_gen_tokens = sum(r.token_count for r in outputs)
                     pending_future = executor.submit(
                         _score_batch, eval_obj, batch_indices, batch_examples,
-                        outputs, use_pass_k, pass_k,
+                        outputs, use_pass_k, pass_k, mean_k,
                     )
-                    chunk_idx += batch_size
+                    chunk_idx += step
 
                 if pending_future is not None:
                     score_start = time.time()
@@ -413,6 +612,8 @@ def evaluate(
                 metric = eval_obj.metric_name
                 if use_pass_k:
                     metric = f"pass@{pass_k}"
+                elif mean_k > 1:
+                    metric = f"mean@{mean_k}"
 
                 state["results"][model_key][eval_name] = {
                     "score": round(avg_score, 4),
@@ -430,6 +631,8 @@ def evaluate(
                     "failure_types": dict(failure_types),
                     "_complete": True,
                 }
+                if mean_k > 1:
+                    state["results"][model_key][eval_name]["samples_per_prompt"] = mean_k
 
                 gen_tok_per_sec = total_gen_tokens / total_gen_time if total_gen_time > 0 else 0
                 state.setdefault("timing", {}).setdefault(model_key, {})[eval_name] = {
@@ -439,7 +642,7 @@ def evaluate(
                     "generated_tokens": total_gen_tokens,
                     "tokens_per_second": round(gen_tok_per_sec, 1),
                     "examples_per_second": round(n_total / elapsed, 2) if elapsed > 0 else 0,
-                    "batch_size": batch_size,
+                    "batch_size": step,
                 }
 
                 infra_msg = ""
@@ -497,7 +700,30 @@ def _safe_trunc(text, limit: int) -> str | None:
     return str(text)[:limit]
 
 
-def _score_batch(eval_obj, batch_indices, batch_examples, outputs, use_pass_k, pass_k_val):
+def _score_mean_at_k(eval_obj, ex, gen_result) -> tuple[float, list[dict]]:
+    """Score every sample of one example; the example score is their mean.
+
+    Sample texts are stored in full: the final answer sits at the end of the
+    output, so truncating would drop exactly the part that was scored.
+    """
+    per_sample_trunc = gen_result.sample_truncated or [None] * len(gen_result.text)
+    sample_results = []
+    for sample, trunc in zip(gen_result.text, per_sample_trunc):
+        s, info = eval_obj.score(sample, ex["ground_truth"], example=ex)
+        sample_results.append({
+            "output": sample,
+            "score": s,
+            "parse_status": info.get("status", "unknown"),
+            "parsed": info.get("parsed"),
+            "failure_type": info.get("failure_type"),
+            "truncated": trunc,
+        })
+    if not sample_results:
+        return 0.0, sample_results
+    return sum(sr["score"] for sr in sample_results) / len(sample_results), sample_results
+
+
+def _score_batch(eval_obj, batch_indices, batch_examples, outputs, use_pass_k, pass_k_val, mean_k=1):
     records = []
     for j, (idx, ex) in enumerate(zip(batch_indices, batch_examples)):
         gen_result = outputs[j]
@@ -508,7 +734,16 @@ def _score_batch(eval_obj, batch_indices, batch_examples, outputs, use_pass_k, p
 
         failure_type = None
         try:
-            if use_pass_k:
+            if mean_k > 1 and not use_pass_k:
+                example_score, sample_results = _score_mean_at_k(eval_obj, ex, gen_result)
+                first = sample_results[0] if sample_results else {}
+                extracted = first.get("parsed") or (
+                    eval_obj.extract_answer(sample_outputs[0]) if sample_outputs else None
+                )
+                parse_status = first.get("parse_status", "unknown")
+                failure_type = first.get("failure_type")
+                status = "ok" if example_score > 0 else "incorrect"
+            elif use_pass_k:
                 sample_results = []
                 for sample in sample_outputs:
                     s, info = eval_obj.score(sample, ex["ground_truth"], example=ex)
@@ -563,6 +798,8 @@ def _score_batch(eval_obj, batch_indices, batch_examples, outputs, use_pass_k, p
         }
         if sample_results is not None:
             record["samples"] = sample_results
+            if mean_k > 1 and not use_pass_k:
+                record["sample_scores"] = [sr["score"] for sr in sample_results]
         if error_tb is not None:
             record["error"] = error_tb
         records.append(record)
@@ -597,18 +834,25 @@ def quick_eval(
     tokenizer=None,
     eval_configs: str | list[dict] = "default",
     limit: int | None = 50,
-    batch_size: int | None = 8,
+    batch_size: int | str | None = "default",
     max_new_tokens: int | None = 512,
     temperature: float = 0.0,
     pass_k: int | None = None,
     think: bool = False,
     output_dir: str | None = None,
     callback: Callable[[dict], None] | None = None,
+    samples_per_prompt: int = 1,
+    seed: int | None = None,
+    top_p: float = 1.0,
+    lora_path: str | None = None,
 ) -> dict:
     """Run evaluations on a pre-loaded model and return results.
 
     Designed for training-loop integration — accepts a model object directly
     (vLLM LLM or HuggingFace model) instead of a path.
+
+    ``lora_path`` (vLLM only) applies a local PEFT adapter per request; the LLM
+    must have been created with ``enable_lora=True``. For HF, pass a PeftModel.
 
     Returns ``{eval_name: {"score": float, "n": int, ...}, ...}``.
     """
@@ -630,6 +874,19 @@ def quick_eval(
 
     if limit is not None and limit < 1:
         raise ValueError(f"limit must be >= 1, got {limit}")
+    batch_size = _resolve_batch_size(batch_size, backend, auto_tokens=max_new_tokens is None)
+    _validate_sampling(eval_configs, samples_per_prompt, temperature, top_p)
+
+    lora_request = None
+    if lora_path is not None:
+        if backend != "vllm":
+            raise ValueError(
+                "quick_eval lora_path is only supported for vLLM models; "
+                "for HuggingFace, pass a peft PeftModel as `model` instead"
+            )
+        lora_request = _build_lora_request(_adapter_identity(lora_path))
+
+    _check_scorer_dependencies(eval_configs)
 
     if batch_size is None or max_new_tokens is None:
         from eval_anything.utils.auto_tune import auto_tune_params
@@ -637,7 +894,7 @@ def quick_eval(
             model, backend, batch_size=batch_size, max_new_tokens=max_new_tokens,
         )
 
-    generate_fn = _make_generate_fn(backend, model, tokenizer)
+    generate_fn = _make_generate_fn(backend, model, tokenizer, lora_request=lora_request)
 
     results: dict = {}
     all_examples: dict = {}
@@ -652,10 +909,12 @@ def quick_eval(
 
         eval_max_tokens = eval_obj.max_new_tokens or max_new_tokens
         use_pass_k = pass_k is not None and eval_obj.is_code_eval
-        num_samples = pass_k if use_pass_k else 1
+        mean_k = _effective_samples_per_prompt(eval_obj, samples_per_prompt)
+        num_samples = pass_k if use_pass_k else mean_k
         sample_temp = temperature if temperature > 0 else (0.8 if use_pass_k else 0.0)
 
         prompts = [eval_obj.format_prompt(ex, tokenizer) for ex in data]
+        step = _chunk_size(batch_size, len(prompts))
 
         total_score = 0.0
         correct = 0
@@ -667,9 +926,9 @@ def quick_eval(
         examples_list: list[dict] = []
         qe_failure_types: dict[str, int] = {}
 
-        for i in range(0, len(prompts), batch_size):
-            chunk_prompts = prompts[i:i + batch_size]
-            chunk_data = data[i:i + batch_size]
+        for i in range(0, len(prompts), step):
+            chunk_prompts = prompts[i:i + step]
+            chunk_data = data[i:i + step]
 
             gen_start = time.time()
             try:
@@ -678,6 +937,8 @@ def quick_eval(
                     max_new_tokens=eval_max_tokens,
                     temperature=sample_temp,
                     num_return_sequences=num_samples,
+                    top_p=top_p,
+                    seed=seed,
                 )
                 total_gen_time += time.time() - gen_start
             except Exception as e:
@@ -694,8 +955,12 @@ def quick_eval(
                 example_score = 0.0
                 status = "error"
                 ft = None
+                qe_samples = None
                 try:
-                    if use_pass_k:
+                    if mean_k > 1 and not use_pass_k:
+                        example_score, qe_samples = _score_mean_at_k(eval_obj, ex, gen_result)
+                        ft = qe_samples[0]["failure_type"] if qe_samples else None
+                    elif use_pass_k:
                         sample_results = []
                         for sample in gen_result.text:
                             s, _info = eval_obj.score(sample, ex["ground_truth"], example=ex)
@@ -719,16 +984,20 @@ def quick_eval(
 
                 if ft:
                     qe_failure_types[ft] = qe_failure_types.get(ft, 0) + 1
-                examples_list.append({
+                entry = {
                     "example_id": ex["example_id"],
                     "score": example_score,
                     "status": status,
                     "failure_type": ft,
-                })
+                }
+                if qe_samples is not None:
+                    entry["sample_scores"] = [s["score"] for s in qe_samples]
+                    entry["samples"] = qe_samples
+                examples_list.append(entry)
             total_score_time += time.time() - score_start
 
             if callback is not None:
-                done = min(i + batch_size, len(data))
+                done = min(i + step, len(data))
                 scored = correct + incorrect + errored
                 callback({
                     "eval": eval_name,
@@ -743,6 +1012,8 @@ def quick_eval(
         metric = eval_obj.metric_name
         if use_pass_k:
             metric = f"pass@{pass_k}"
+        elif mean_k > 1:
+            metric = f"mean@{mean_k}"
 
         gen_tok_per_sec = total_gen_tokens / total_gen_time if total_gen_time > 0 else 0
 
@@ -761,6 +1032,8 @@ def quick_eval(
                 "tokens_per_second": round(gen_tok_per_sec, 1),
             },
         }
+        if mean_k > 1:
+            results[eval_name]["samples_per_prompt"] = mean_k
         all_examples[eval_name] = examples_list
         print(f"  {eval_name}: {avg_score:.1%} ({correct}/{n_total}) [{gen_tok_per_sec:.0f} tok/s]")
 

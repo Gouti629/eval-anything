@@ -563,6 +563,111 @@ class TestThinkSuppressionPatterns:
         assert "<think>" in prompt
 
 
+class Qwen3StubTokenizer:
+    """Records kwargs and renders the tail of Qwen3's chat template.
+
+    Qwen3 appends an empty think block only when ``enable_thinking`` is
+    explicitly False; it never emits a dangling ``assistant\\n<think>\\n``.
+    """
+
+    def __init__(self):
+        self.calls = []
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **kwargs):
+        self.calls.append({"tokenize": tokenize, "add_generation_prompt": add_generation_prompt, **kwargs})
+        out = "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages)
+        if add_generation_prompt:
+            out += "<|im_start|>assistant\n"
+            if kwargs.get("enable_thinking") is False:
+                out += "<think>\n\n</think>\n\n"
+        return out
+
+
+class TestQwen3EnableThinking:
+    def _make_eval(self, think):
+        cfg = {"name": "t", "dataset": "d", "question_field": "q", "answer_field": "a",
+               "system_prompt": "Be brief."}
+        return GenericEval(cfg, think=think)
+
+    def _example(self):
+        return {"question": "What is 1+1?", "ground_truth": "2", "_raw": {}}
+
+    def test_think_off_passes_kwarg_and_keeps_empty_think_block(self):
+        tok = Qwen3StubTokenizer()
+        prompt = self._make_eval(think=False).format_prompt(self._example(), tok)
+        assert tok.calls[-1]["enable_thinking"] is False
+        assert prompt.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+
+    def test_think_on_passes_kwarg_and_has_bare_assistant_turn(self):
+        tok = Qwen3StubTokenizer()
+        prompt = self._make_eval(think=True).format_prompt(self._example(), tok)
+        assert tok.calls[-1]["enable_thinking"] is True
+        assert prompt.endswith("<|im_start|>assistant\n")
+        assert "<think>" not in prompt
+
+    def test_think_off_suppression_does_not_mangle_closed_block(self):
+        """The legacy pattern '<|im_start|>assistant\\n<think>\\n' is a prefix of
+        Qwen3's non-thinking suffix; it must not be rewritten into a stray </think>."""
+        tok = Qwen3StubTokenizer()
+        prompt = self._make_eval(think=False).format_prompt(self._example(), tok)
+        assert "<|im_start|>assistant\n\n</think>" not in prompt
+        assert prompt.count("<think>") == prompt.count("</think>") == 1
+
+    def test_legacy_tokenizer_without_kwargs_still_uses_chat_template(self):
+        class LegacyTok:
+            def apply_chat_template(self, messages, tokenize, add_generation_prompt):
+                return "CHAT:" + messages[-1]["content"] + "<|im_start|>assistant\n<think>\n"
+
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")  # the plain-format fallback warns; it must not trigger
+            prompt = self._make_eval(think=False).format_prompt(self._example(), LegacyTok())
+        assert prompt.startswith("CHAT:")
+        assert prompt.endswith("<|im_start|>assistant\n")
+
+    def test_unrelated_type_error_still_falls_back(self):
+        class BrokenTok:
+            def apply_chat_template(self, *a, **kw):
+                raise TypeError("something else entirely")
+
+        with pytest.warns(UserWarning, match="apply_chat_template failed"):
+            prompt = self._make_eval(think=False).format_prompt(self._example(), BrokenTok())
+        assert prompt.endswith("assistant: ")
+
+    def test_open_think_still_suppressed_for_other_families(self):
+        class AlwaysThinkTok:
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kw):
+                return "<|start_header_id|>assistant<|end_header_id|>\n\n<think>\n"
+
+        prompt = self._make_eval(think=False).format_prompt(self._example(), AlwaysThinkTok())
+        assert "<think>" not in prompt
+
+
+class TestSamplesPerPromptConfig:
+    _BASE = {"name": "t", "dataset": "d", "question_field": "q", "answer_field": "a"}
+
+    def test_valid_value_accepted(self):
+        assert validate_config({**self._BASE, "samples_per_prompt": 4}) == []
+
+    @pytest.mark.parametrize("bad", [0, -1, 2.5, "4", True])
+    def test_invalid_values_rejected(self, bad):
+        errors = validate_config({**self._BASE, "samples_per_prompt": bad})
+        assert any("samples_per_prompt" in e for e in errors)
+
+    def test_rejected_for_code_exec(self):
+        errors = validate_config({**self._BASE, "scorer": "code_exec", "samples_per_prompt": 4})
+        assert any("pass_k" in e for e in errors)
+
+    def test_override_changes_config_fingerprint(self):
+        fp1 = config_fingerprint({**self._BASE}, {"temperature": 1.0})
+        fp2 = config_fingerprint({**self._BASE, "samples_per_prompt": 4}, {"temperature": 1.0})
+        assert fp1 != fp2
+
+    def test_stored_on_eval(self):
+        assert GenericEval({**self._BASE, "samples_per_prompt": 3}).samples_per_prompt == 3
+        assert GenericEval({**self._BASE}).samples_per_prompt is None
+
+
 class TestAnswerTransformRegistry:
     def test_livecodebench_transform_stdin(self):
         raw = [{"input": "5", "output": "10", "testtype": "stdin"}]

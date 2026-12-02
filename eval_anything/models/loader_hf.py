@@ -1,4 +1,18 @@
-def load_model_hf(model_path: str, device: str = "cuda", dtype: str = "bfloat16"):
+from __future__ import annotations
+
+
+def _wrap_with_lora(model, lora_path: str):
+    try:
+        from peft import PeftModel
+    except ImportError as e:
+        raise ImportError(
+            "Loading a LoRA adapter with the HF backend requires peft. "
+            "Install it with: pip install 'eval-anything[lora]' (or: pip install peft)"
+        ) from e
+    return PeftModel.from_pretrained(model, lora_path)
+
+
+def load_model_hf(model_path: str, device: str = "cuda", dtype: str = "bfloat16", lora_path: str | None = None):
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -29,6 +43,8 @@ def load_model_hf(model_path: str, device: str = "cuda", dtype: str = "bfloat16"
         load_kwargs["device_map"] = {"": idx}
 
     model = AutoModelForCausalLM.from_pretrained(model_path, **load_kwargs)
+    if lora_path is not None:
+        model = _wrap_with_lora(model, lora_path)
     if not device.startswith("cuda"):
         model = model.to(device)
     model.eval()

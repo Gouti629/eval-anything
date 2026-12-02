@@ -16,12 +16,33 @@ _VALID_SCORERS = set(SCORERS.keys())
 _VALID_FORMATTERS = {"plain", "multiple_choice", "code_completion"}
 _FUNC_NAME_RE = re.compile(r"assert\s+(\w+)\s*\(")
 
+# Fallback for chat templates that always open a <think> block in the generation
+# prompt and ignore ``enable_thinking``. Templates that honour ``enable_thinking``
+# (e.g. Qwen3) are controlled through the kwarg instead; see ``format_prompt``.
 _THINK_SUPPRESSION_PATTERNS = [
     ("<|im_start|>assistant\n<think>\n", "<|im_start|>assistant\n"),
     ("<|start_header_id|>assistant<|end_header_id|>\n\n<think>\n", "<|start_header_id|>assistant<|end_header_id|>\n\n"),
     ("<start_of_turn>model\n<think>\n", "<start_of_turn>model\n"),
     ("assistant\n<think>\n", "assistant\n"),
 ]
+
+
+def _suppress_open_think(prompt: str) -> str:
+    """Remove a dangling ``<think>`` opener from the generation prompt.
+
+    A think block that the template already closed (Qwen3 with
+    ``enable_thinking=False`` renders ``<think>\\n\\n</think>\\n\\n``) is the
+    template's own non-thinking signal and is left untouched; stripping its
+    opener would leave a stray ``</think>`` in the prompt.
+    """
+    for pattern, replacement in _THINK_SUPPRESSION_PATTERNS:
+        idx = prompt.rfind(pattern)
+        if idx == -1:
+            continue
+        if "</think>" in prompt[idx + len(pattern):]:
+            return prompt
+        return prompt.replace(pattern, replacement)
+    return prompt
 
 
 def _extract_func_name(ground_truth) -> str | None:
@@ -159,6 +180,12 @@ def validate_config(config: dict) -> list[str]:
     transform = config.get("answer_transform")
     if transform is not None and transform not in _ANSWER_TRANSFORMS:
         errors.append(f"Unknown answer_transform {transform!r}. Valid: {sorted(_ANSWER_TRANSFORMS)}")
+    spp = config.get("samples_per_prompt")
+    if spp is not None:
+        if isinstance(spp, bool) or not isinstance(spp, int) or spp < 1:
+            errors.append(f"samples_per_prompt must be an integer >= 1, got {spp!r}")
+        elif spp > 1 and scorer == "code_exec":
+            errors.append("samples_per_prompt is not supported for code_exec evals; use pass_k instead")
     return errors
 
 
@@ -181,6 +208,7 @@ def config_fingerprint(config: dict, gen_params: dict) -> str:
         "few_shot": config.get("few_shot"),
         "few_shot_split": config.get("few_shot_split", "train"),
         "few_shot_seed": config.get("few_shot_seed", 42),
+        "samples_per_prompt_override": config.get("samples_per_prompt"),
         **gen_params,
     }, sort_keys=True)
     return hashlib.sha256(canonical.encode()).hexdigest()[:16]
@@ -210,6 +238,7 @@ class GenericEval:
         self.few_shot = config.get("few_shot", None)
         self.few_shot_split = config.get("few_shot_split", "train")
         self.few_shot_seed = config.get("few_shot_seed", 42)
+        self.samples_per_prompt = config.get("samples_per_prompt", None)
         self.think = think
         self._scorer_fn = SCORERS[self.scorer_name]
         self._few_shot_examples: list[dict] | None = None
@@ -377,9 +406,20 @@ class GenericEval:
         messages.append({"role": "user", "content": question})
 
         try:
-            prompt = tokenizer.apply_chat_template(
-                messages, tokenize=False, add_generation_prompt=True
-            )
+            try:
+                # Qwen3-style templates switch thinking on/off via this kwarg; HF
+                # forwards unknown kwargs to the template, which ignores them.
+                prompt = tokenizer.apply_chat_template(
+                    messages, tokenize=False, add_generation_prompt=True,
+                    enable_thinking=self.think,
+                )
+            except TypeError as e:
+                # Tokenizer-like objects whose signature has no **kwargs.
+                if "enable_thinking" not in str(e):
+                    raise
+                prompt = tokenizer.apply_chat_template(
+                    messages, tokenize=False, add_generation_prompt=True
+                )
         except Exception as e:
             import warnings
             warnings.warn(f"apply_chat_template failed ({e}), using plain format", stacklevel=2)
@@ -389,10 +429,7 @@ class GenericEval:
             prompt += "assistant: "
 
         if not self.think:
-            for pattern, replacement in _THINK_SUPPRESSION_PATTERNS:
-                if pattern in prompt:
-                    prompt = prompt.replace(pattern, replacement)
-                    break
+            prompt = _suppress_open_think(prompt)
         return prompt
 
     def score(self, generated: str, ground_truth, example: dict | None = None) -> tuple[float, dict]:
@@ -419,7 +456,7 @@ class GenericEval:
             from eval_anything.rewards.scorers import _NUMBER_RE
             numbers = _NUMBER_RE.findall(clean)
             return numbers[-1] if numbers else None
-        if self.scorer_name == "boxed_latex":
+        if self.scorer_name in ("boxed_latex", "math_verify"):
             from eval_anything.rewards.scorers import _extract_boxed
             return _extract_boxed(clean)
         if self.scorer_name == "letter_match":

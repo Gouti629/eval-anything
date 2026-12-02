@@ -1,0 +1,25 @@
+# Boxed-answer math evals scored with HuggingFace math-verify.
+# Requires: pip install -e ".[math]"   (Python >= 3.10)
+#
+# Both evals ask for the final answer in \boxed{}; a completion without a box
+# scores 0 (the math_verify scorer has no last-number fallback).
+
+- name: math500
+  dataset: HuggingFaceH4/MATH-500
+  split: test
+  question_field: problem
+  answer_field: answer
+  scorer: math_verify
+  max_new_tokens: 1024
+  system_prompt: "Please reason step by step, and put your final answer within \\boxed{}."
+
+- name: gsm8k
+  dataset: openai/gsm8k
+  config: ['main']
+  split: test
+  question_field: question
+  answer_field: answer
+  delimiter: "####"
+  scorer: math_verify
+  max_new_tokens: 1024
+  system_prompt: "Please reason step by step, and put your final answer within \\boxed{}."

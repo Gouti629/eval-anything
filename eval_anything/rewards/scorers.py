@@ -157,6 +157,83 @@ def boxed_latex(output: str, ground_truth: str, **kwargs) -> tuple[float, dict]:
         return 0.0, {"parsed": extracted, "status": status, "failure_type": "wrong_answer"}
 
 
+_MATH_VERIFY_MIN_VERSION = (0, 8, 0)
+_math_verify_fns = None
+
+
+def _load_math_verify():
+    """Import math-verify lazily and return ``(parse, verify)``.
+
+    Requires math-verify >= 0.8.0: older releases cannot disable their
+    timeouts, and with ``None`` they fail inside a swallowed exception, which
+    would silently score every answer as wrong.
+    """
+    global _math_verify_fns
+    if _math_verify_fns is not None:
+        return _math_verify_fns
+    try:
+        from math_verify import parse, verify
+    except ImportError as e:
+        raise ImportError(
+            "The math_verify scorer needs the math-verify package (Python >= 3.10). "
+            "Install it with: pip install 'eval-anything[math]'"
+        ) from e
+    try:
+        from importlib.metadata import version
+        installed = tuple(int(p) for p in re.findall(r"\d+", version("math-verify"))[:3])
+    except Exception:
+        installed = None
+    if installed is not None and installed < _MATH_VERIFY_MIN_VERSION:
+        raise ImportError(
+            f"math-verify >= {'.'.join(map(str, _MATH_VERIFY_MIN_VERSION))} is required "
+            f"(found {'.'.join(map(str, installed))}). Upgrade with: pip install -U 'math-verify>=0.8.0'"
+        )
+    _math_verify_fns = (parse, verify)
+    return _math_verify_fns
+
+
+def _math_verify_ground_truth(ground_truth: str, delimiter: str | None) -> str:
+    if delimiter and delimiter in ground_truth:
+        return ground_truth.split(delimiter)[-1].replace(",", "").strip()
+    return ground_truth.strip()
+
+
+def math_verify(output: str, ground_truth: str, delimiter: str | None = None, **kwargs) -> tuple[float, dict]:
+    """Score the last ``\\boxed{...}`` in ``output`` with HuggingFace math-verify.
+
+    No box means score 0 (there is deliberately no last-number fallback).
+    ``delimiter`` selects the text after it in the ground truth and strips
+    thousands separators (GSM8K ``"#### 1,000"`` -> ``"1000"``).
+
+    math-verify's own timeouts are disabled: on POSIX they use ``signal.alarm``,
+    which raises outside the main thread (the runner scores in a worker
+    thread), and on Windows they spawn a process per call. Disabling them keeps
+    scores independent of the calling thread and platform.
+    """
+    parse, verify = _load_math_verify()
+
+    clean = _strip_think(output)
+    if not clean.strip():
+        return 0.0, {"parsed": None, "status": "missing", "failure_type": "empty"}
+
+    pred = _extract_boxed(clean)
+    if pred is None:
+        return 0.0, {"parsed": None, "status": "missing", "failure_type": "format_error"}
+
+    gt = _math_verify_ground_truth(ground_truth, delimiter)
+    gold_parsed = parse("\\boxed{" + gt + "}", parsing_timeout=None)
+    if not gold_parsed:
+        return 0.0, {"parsed": pred, "status": "gt_parse_error", "failure_type": "format_error"}
+
+    pred_parsed = parse("\\boxed{" + pred + "}", parsing_timeout=None)
+    if not pred_parsed:
+        return 0.0, {"parsed": pred, "status": "parse_error", "failure_type": "format_error"}
+
+    score = 1.0 if verify(gold_parsed, pred_parsed, timeout_seconds=None) else 0.0
+    ft = "correct" if score == 1.0 else "wrong_answer"
+    return score, {"parsed": pred, "status": "parsed", "failure_type": ft}
+
+
 _FINAL_ANSWER_RE = re.compile(
     r"(?:the\s+answer\s+is|answer:\s*|my\s+answer\s+is)\s*\(?([A-Da-d])\)?",
     re.IGNORECASE,
@@ -224,6 +301,7 @@ SCORERS = {
     "exact_match": exact_match,
     "number_extract": number_extract,
     "boxed_latex": boxed_latex,
+    "math_verify": math_verify,
     "letter_match": letter_match,
     "code_exec": code_exec,
 }
