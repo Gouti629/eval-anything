@@ -212,7 +212,7 @@ Code evals (`code_exec` scorer) run model-generated code. Sandbox options:
 | `docker` | Any | `--network=none --memory=512m --pids-limit=64`, explicit opt-in |
 | `none` | Any | Subprocess with restricted env vars and resource limits |
 
-`auto` selects bwrap if available, otherwise falls back to `none` with a warning. Use `--sandbox docker` to opt into Docker isolation.
+`auto` selects bwrap if it is installed **and** can actually create a sandbox (checked once at startup), otherwise falls back to `none` with a warning. On Ubuntu 24.04+, AppArmor blocks the unprivileged user namespaces bwrap needs by default. Use `--sandbox docker` to opt into Docker isolation.
 
 ## Resume and fingerprinting
 

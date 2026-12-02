@@ -7,6 +7,23 @@ import tempfile
 
 _sandbox_mode = "auto"
 _sandbox_warned = False
+_bwrap_probe: "tuple[bool, str] | None" = None  # cached (works, stderr) from _probe_bwrap
+
+_BWRAP_ARGS = [
+    "--ro-bind", "/", "/",
+    "--tmpfs", "/tmp",
+    "--tmpfs", "/home",
+    "--tmpfs", "/run",
+    "--dev", "/dev",
+    "--proc", "/proc",
+    "--unshare-all",
+    "--die-with-parent",
+]
+
+_USERNS_HINT = (
+    "On Ubuntu 24.04+ this is usually the AppArmor restriction on unprivileged user "
+    "namespaces (sysctl kernel.apparmor_restrict_unprivileged_userns)."
+)
 
 
 def set_sandbox_mode(mode: str):
@@ -19,11 +36,45 @@ def set_sandbox_mode(mode: str):
     _sandbox_warned = False
 
 
+def _probe_bwrap() -> "tuple[bool, str]":
+    """Check once whether bwrap can actually start a sandbox with our flags.
+
+    An installed bwrap can still fail at startup (e.g. user namespaces blocked
+    by AppArmor). Every run would then exit non-zero, which reads as "the
+    tests failed", so all code would silently score 0.
+    """
+    global _bwrap_probe
+    if _bwrap_probe is None:
+        try:
+            result = subprocess.run(
+                ["bwrap", *_BWRAP_ARGS, sys.executable, "-I", "-c", "pass"],
+                capture_output=True,
+                timeout=30,
+                cwd="/tmp",
+            )
+            detail = result.stderr.decode(errors="replace").strip()[:500]
+            _bwrap_probe = (result.returncode == 0, detail or f"exit code {result.returncode}")
+        except (OSError, subprocess.SubprocessError) as e:
+            _bwrap_probe = (False, str(e))
+    return _bwrap_probe
+
+
 def _detect_sandbox() -> str:
+    global _sandbox_warned
     if _sandbox_mode != "auto":
         return _sandbox_mode
     if platform.system() != "Windows" and shutil.which("bwrap"):
-        return "bwrap"
+        ok, detail = _probe_bwrap()
+        if ok:
+            return "bwrap"
+        if not _sandbox_warned:
+            print(
+                f"\n  WARNING: bwrap is installed but cannot create a sandbox ({detail}).\n"
+                f"  {_USERNS_HINT}\n"
+                "  Falling back to UNSANDBOXED execution. Use --sandbox docker for isolation.\n",
+                flush=True,
+            )
+            _sandbox_warned = True
     return "none"
 
 
@@ -38,6 +89,12 @@ def execute_code_detailed(code: str, test_code: str, timeout: int = 10) -> tuple
     if sandbox == "docker":
         return _execute_docker(full_code, timeout)
     if sandbox == "bwrap":
+        ok, detail = _probe_bwrap()
+        if not ok:
+            raise RuntimeError(
+                f"sandbox 'bwrap' was requested but bubblewrap cannot start a sandbox here: {detail}. "
+                f"{_USERNS_HINT}"
+            )
         return _execute_bwrap(full_code, timeout)
 
     global _sandbox_warned
@@ -110,18 +167,7 @@ def _execute_bwrap(full_code: str, timeout: int) -> float:
             f.write(full_code)
 
         result = subprocess.run(
-            [
-                "bwrap",
-                "--ro-bind", "/", "/",
-                "--tmpfs", "/tmp",
-                "--tmpfs", "/home",
-                "--tmpfs", "/run",
-                "--dev", "/dev",
-                "--proc", "/proc",
-                "--unshare-all",
-                "--die-with-parent",
-                sys.executable, "-I", "-u", temp_path,
-            ],
+            ["bwrap", *_BWRAP_ARGS, sys.executable, "-I", "-u", temp_path],
             capture_output=True,
             timeout=timeout,
             cwd="/tmp",

@@ -5,6 +5,8 @@
 ### Fixed
 - **Qwen3 thinking mode was not turned off.** `format_prompt` now passes `enable_thinking=<think>` to `apply_chat_template`. Qwen3's template only switches thinking off through this kwarg (it renders an empty `<think>\n\n</think>\n\n` block). It never emits the `assistant\n<think>\n` opener the suppression patterns look for, so evals with `--think` off actually ran in thinking mode. The suppression patterns still apply to other model families, but they now leave a think block alone when the template already closed it; before, they would have turned Qwen3's non-thinking suffix into a stray `</think>`. Tokenizer objects whose `apply_chat_template` takes no `**kwargs` are called without the kwarg.
 
+- **Code evals scored 0% when bubblewrap was installed but couldn't create a sandbox.** That's the default on Ubuntu 24.04+, where AppArmor restricts unprivileged user namespaces, and it now includes GitHub's `ubuntu-latest` runners. `--sandbox auto` picked `bwrap` just because it was installed, so every program exited non-zero and was scored as failing. bwrap is now probed once with the real sandbox flags. `auto` falls back to unsandboxed execution with a warning, and an explicit `--sandbox bwrap` raises a clear error instead of scoring 0.
+
 ### Added
 - **LoRA adapters**: `--lora PATH` / `--max_lora_rank N` (`lora_path=`, `max_lora_rank=` in `evaluate`; `lora_path=` in `quick_eval`).
   - vLLM: `load_model(enable_lora=, max_lora_rank=)`, plus a `LoRARequest` passed to every `llm.generate`. Its int id is stable for a given adapter path and weights hash.

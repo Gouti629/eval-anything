@@ -105,3 +105,67 @@ class TestSandboxMode:
     def test_unsandboxed_still_works(self):
         set_sandbox_mode("none")
         assert execute_code("x = 1 + 1", "assert x == 2") == 1.0
+
+
+class TestBwrapProbe:
+    """bwrap installed but unable to create namespaces (Ubuntu 24.04+ AppArmor default)
+    must not make every program "fail"; simulated here so it runs on any OS."""
+
+    @pytest.fixture
+    def linux_with_bwrap(self, monkeypatch):
+        import subprocess
+
+        from eval_anything.rewards import code_execution as ce
+
+        monkeypatch.setattr(ce, "_bwrap_probe", None)
+        monkeypatch.setattr(ce, "_sandbox_warned", False)
+        monkeypatch.setattr(ce, "_sandbox_mode", "auto")
+        monkeypatch.setattr(ce.platform, "system", lambda: "Linux")
+        monkeypatch.setattr(ce.shutil, "which", lambda name: "/usr/bin/bwrap")
+        calls = []
+
+        def install(returncode, stderr=b""):
+            def fake_run(cmd, **kw):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, returncode, b"", stderr)
+            monkeypatch.setattr(ce.subprocess, "run", fake_run)
+            return calls
+
+        return ce, install
+
+    def test_broken_bwrap_falls_back_to_none(self, linux_with_bwrap, capsys):
+        ce, install = linux_with_bwrap
+        install(1, b"bwrap: setting up uid map: Permission denied")
+        assert ce._detect_sandbox() == "none"
+        out = capsys.readouterr().out
+        assert "cannot create a sandbox" in out and "uid map" in out
+
+    def test_working_bwrap_is_used(self, linux_with_bwrap):
+        ce, install = linux_with_bwrap
+        calls = install(0)
+        assert ce._detect_sandbox() == "bwrap"
+        assert calls[0][0] == "bwrap" and "--unshare-all" in calls[0]
+
+    def test_probe_runs_once(self, linux_with_bwrap):
+        ce, install = linux_with_bwrap
+        calls = install(1, b"denied")
+        ce._detect_sandbox()
+        ce._detect_sandbox()
+        assert len(calls) == 1
+
+    def test_explicit_bwrap_that_cannot_start_raises(self, linux_with_bwrap):
+        ce, install = linux_with_bwrap
+        install(1, b"bwrap: No permissions to create new namespace")
+        ce.set_sandbox_mode("bwrap")
+        try:
+            with pytest.raises(RuntimeError, match="cannot start a sandbox"):
+                ce.execute_code_detailed("x = 1", "assert x == 1")
+        finally:
+            ce.set_sandbox_mode("auto")
+
+    def test_missing_bwrap_never_probes(self, linux_with_bwrap, monkeypatch):
+        ce, install = linux_with_bwrap
+        calls = install(0)
+        monkeypatch.setattr(ce.shutil, "which", lambda name: None)
+        assert ce._detect_sandbox() == "none"
+        assert calls == []
